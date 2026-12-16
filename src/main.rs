@@ -575,52 +575,14 @@ async fn unpack_layers(source: PackedLayers, destination: &PathBuf) {
 }
 
 // https://docs.docker.com/reference/dockerfile/#understand-how-cmd-and-entrypoint-interact
+// https://github.com/moby/moby/blob/v28.5.2/daemon/container.go#L172
 fn compile_cmd(config: &ImageConfig) -> Result<(String, Vec<String>), Box<dyn Error>> {
-    match &config.entrypoint {
-        Some(entrypoint) => {
-            match &config.cmd {
-                Some(cmd) => {
-                    let mut iter = entrypoint.into_iter();
+    let entrypoint = config.entrypoint.as_deref().unwrap_or_default();
+    let cmd = config.cmd.as_deref().unwrap_or_default();
+    let args = [entrypoint, cmd].concat();
 
-                    let command = match iter.next() {
-                        Some(v) => v,
-                        None => return Err("cmd is set but empty".into())
-                    };
-
-                    let mut entry = entrypoint.into_iter().map(|x| x.to_owned()).collect::<Vec<String>>();
-                    entry.extend_from_slice(&cmd);
-                    return Ok((command.to_owned(), entry))
-                },
-                None => {
-                    let mut iter = entrypoint.into_iter();
-
-                    let cmd = match iter.next() {
-                        Some(v) => v,
-                        None => return Err("cmd is set but empty".into())
-                    };
-
-                    return Ok((cmd.to_owned(), entrypoint.into_iter().map(|x| x.to_owned()).collect::<Vec<String>>()))
-                }
-            }
-        },
-        None => {
-            match &config.cmd {
-                Some(cmd) => {
-                    let mut iter = cmd.into_iter();
-
-                    let command = match iter.next() {
-                        Some(v) => v,
-                        None => return Err("cmd is set but empty".into())
-                    };
-
-                    return Ok((command.to_owned(), cmd.into_iter().map(|x| x.to_owned()).collect::<Vec<String>>()))
-                },
-                None => {
-                    return Err("not allowed: entrypoint and cmd isn't set".into())
-                }
-            }
-        }
-    }
+    let command = args.first().ok_or("entrypoint and cmd are empty")?.clone();
+    Ok((command, args))
 }
 
 fn find_sub_mapping(filename: &str) -> Result<(u32, u32), String> {
