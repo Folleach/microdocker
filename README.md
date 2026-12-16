@@ -15,10 +15,11 @@ Written in `Rust`, `Linux`-only.
 - fetches the image and its layers from the [registry](https://github.com/distribution/distribution)
 - combines the layers using the [overlay driver](https://docs.kernel.org/filesystems/overlayfs.html) with [fsconfig](https://man7.org/linux/man-pages/man2/fsconfig.2.html)
 - runs without root ([rootless](https://rootlesscontaine.rs))
-- isolates **{ user, pid, mount }** namespaces and does not touch **{ network, cgroup, time, uts, ipc }**
+- isolates **{ user, pid, mount, cgroup }** namespaces and does not touch **{ network, time, uts, ipc }**
 - creates its own terminal for the container, so you can run interactive commands like `vi` and `htop`
 - restrict some syscalls:  
   `chdir` and `chroot` fail with `EPIPE` (broken pipe) when `--restrict-syscalls` is set
+- prints cpu and memory usage statistics after the container exits, based on cgroup v2
 
 # How to run
 

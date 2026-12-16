@@ -1,4 +1,6 @@
 
+pub mod cgroup_statistics;
+pub mod cgroup;
 pub mod common;
 pub mod command_args;
 pub mod models;

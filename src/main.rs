@@ -1,9 +1,9 @@
 use bytes::Bytes;
 use flate2::{bufread::GzDecoder};
-use log::{info, trace};
+use log::{info, trace, warn};
 use microdocker::{
-    command_args::{Commands, MicordockerCli}, common::{WithErrExt, create_if_not_exists, get_microdocker_data_directory, init_log}, image_repository::ImageRepository, ipc_commands::{CONTAINER_TO_MAIN_SYNC_UID_GID, MAIN_TO_CONTAINER_CONTINUE_AFTER_UID_GID}, libc_wrappers::{
-        FsconfigCommand, Pid, PollResult, chroot, current_winsize, dup2, execve, fork, fsconfig, fsmount, fsopen, get_pidfd_info, get_username, getpid, getuid, grantpt, mount, move_mount, open_tree, pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair, symlink, take_slave_from_fd, umount, unlockpt, unshare
+    cgroup, cgroup_statistics, command_args::{Commands, MicordockerCli}, common::{WithErrExt, create_if_not_exists, get_microdocker_data_directory, init_log}, image_repository::ImageRepository, ipc_commands::{CONTAINER_TO_MAIN_SYNC_UID_GID, MAIN_TO_CONTAINER_CONTINUE_AFTER_UID_GID}, libc_wrappers::{
+        FsconfigCommand, Pid, PollResult, chroot, current_winsize, dup2, execve, fd_name, fork, fsconfig, fsmount, fsopen, get_pidfd_info, get_username, getpid, getuid, grantpt, mkdirat, mount, move_mount, open_tree, openat, pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair, symlink, take_slave_from_fd, umount, unlockpt, unshare
     }, models::{Descriptor, Image, ImageConfig, Index, Manifest}, reference::SimpleReference, seccomp::restrict_syscalls, termios_raii::TermiosState
 };
 use reqwest::{header::HeaderValue, Client, Response};
@@ -14,7 +14,7 @@ use core::panic;
 use std::{
     collections::HashMap, env, error::Error, ffi::CString, fs::{self, File, OpenOptions}, io::{self, BufReader, Read, Seek, SeekFrom, Write}, mem::{self, ManuallyDrop}, os::fd::{AsRawFd, FromRawFd, OwnedFd}, path::PathBuf, process::{Command, Output}, vec
 };
-use libc::{MOVE_MOUNT_F_EMPTY_PATH, S_IRUSR, S_IWUSR, S_IXUSR, chmod, getgid, pollfd};
+use libc::{MOVE_MOUNT_F_EMPTY_PATH, O_WRONLY, S_IRUSR, S_IWUSR, S_IXUSR, chmod, getgid, pollfd};
 use clap::Parser;
 
 const DEFAULT_REGISTRY_ADDRESS: &str = "https://registry-1.docker.io";
@@ -22,6 +22,9 @@ const WWW_AUTHENTICATE_HEADER_NAME: &str = "WWW-Authenticate";
 const INDEX_SCHEMA: &str = "application/vnd.oci.image.index.v1+json";
 const MANIFEST_V2_SCHEMA: &str = "application/vnd.docker.distribution.manifest.v2+json";
 const MANIFEST_LIST_V2_SCHEMA: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
+
+const CGROUP_MICRODOCKER_GROUP: &str = "microdocker";
+const CGROUP_CONTAINER_GROUP: &str = "container";
 
 /*
 data_directory structure:
@@ -51,6 +54,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let work_dir = create_if_not_exists(current_container_directory.join("work"), 0o700)?;
     let diff_dir = create_if_not_exists(current_container_directory.join("diff"), 0o700)?;
     let merged_dir = create_if_not_exists(current_container_directory.join("merged"), 0o700)?;
+
+    let current_cgroup = {
+        match init_cgroup() {
+            Ok(group) => Some(group),
+            Err(reason) => {
+                info!("disable cgroup feature because {reason}");
+                None
+            }
+        }
+    };
 
     let reference = SimpleReference::parse(&args.reference);
 
@@ -90,15 +103,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dev_tty = open_tree(&libc::AT_FDCWD, "/dev/tty", libc::OPEN_TREE_CLONE).with_err("failed to steal /dev/tty from host")?;
     let dev_null = open_tree(&libc::AT_FDCWD, "/dev/null", libc::OPEN_TREE_CLONE).with_err("failed to steal /dev/null from host")?;
+    let sys_fd = open_tree(&libc::AT_FDCWD, "/sys", libc::OPEN_TREE_CLONE).with_err("failed to steal /sys from host")?;
 
     let (socket_main, socket_container) = socketpair().with_err("socketpair for main <-> container")?;
+
+    if let Some(group) = &current_cgroup {
+        prepare_cgroup(group).with_err("failed to preapre control cgrop")?;
+    }
+
     let controller = ControllerProcessContext {
         main_pid: pid,
         has_terminal: true,
-        mount_points: DetachedMountPoints {
+        mounts: DetachedMounts {
             dev_tty,
-            dev_null
-        }
+            dev_null,
+            sys: sys_fd
+        },
+        cgroup: current_cgroup
     };
 
     match fork().with_err("failed to fork process for intermediate setup")? {
@@ -118,8 +139,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     mem::drop(socket_main);
     let socket = socket_container;
 
+    // impossible after unshare(CLONE_NEWCGROUP)
+    if let Some(group) = &controller.cgroup {
+        let container_group = openat(group, &CGROUP_CONTAINER_GROUP, libc::O_RDONLY)?;
+        cgroup::move_self_into(&container_group).with_err("enter container cgroup")?;
+    }
+
     trace!("unshare the process");
-    unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID)?;
+    unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWCGROUP)?;
     socket_write(&socket, CONTAINER_TO_MAIN_SYNC_UID_GID)?; // request main-process to continue
     match socket_read(&socket)? { // wait the main-process to set up uid/gid map to us
         Some(c) if c != MAIN_TO_CONTAINER_CONTINUE_AFTER_UID_GID => {
@@ -183,23 +210,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     chroot(".")?;
 
     trace!("creating standard paths");
-    let proc_dir = create_if_not_exists("/proc".into(), 0o755)?;
-    let flags = libc::MS_NOEXEC | libc::MS_NODEV | libc::MS_NOSUID;
-    mount("proc", &proc_dir.to_string_lossy(), "proc", flags, None)
-        .with_err("mount /proc failed")?;
 
-    let dev_dir = create_if_not_exists("/dev".into(), 0o755)?;
-    let flags = libc::MS_NOSUID | libc::MS_NOEXEC;
-    mount("tmpfs", &dev_dir.to_string_lossy(), "tmpfs", flags, Some("mode=755,size=65536k"))
-        .with_err("failed to mount /dev as tmpfs")?;
+    create_mount("/proc", "proc", 0o555, libc::MS_NOEXEC | libc::MS_NODEV | libc::MS_NOSUID, None)?;
+    create_mount("/dev", "tmpfs", 0o755, libc::MS_NOSUID | libc::MS_NOEXEC, Some("mode=755,size=65536k"))?;
 
     // https://docs.kernel.org/filesystems/devpts.html
     // https://man7.org/linux/man-pages/man8/mount.8.html (see "Mount options for devpts")
-    let devpts_dir = create_if_not_exists("/dev/pts".into(), 0o755)?;
-    let flags = libc::MS_NOSUID | libc::MS_NOEXEC;
-    mount("devpts", &devpts_dir.to_string_lossy(), "devpts", flags, Some("newinstance,ptmxmode=0666,mode=0620"))
-        .with_err("failed to mount /dev/pts as devpts")?;
-
+    create_mount("/dev/pts", "devpts", 0o755, libc::MS_NOSUID | libc::MS_NOEXEC, Some("newinstance,ptmxmode=0666,mode=0620"))?;
     symlink("pts/ptmx", "/dev/ptmx").with_err("failed to create /dev/ptmx symlink")?;
 
     if controller.has_terminal {
@@ -216,8 +233,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // mknod("/dev/tty", 0o666 | libc::S_IFCHR, libc::makedev(5, 0)).with_err("failed to create /dev/tty")?;
         File::create("/dev/tty").with_err("failed to create /dev/tty")?;
-        move_mount(Some(&controller.mount_points.dev_tty), None, None, Some("/dev/tty"), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move /dev/tty")?;
-        mem::drop(controller.mount_points.dev_tty);
+        move_mount(Some(&controller.mounts.dev_tty), None, None, Some("/dev/tty"), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move /dev/tty")?;
+        mem::drop(controller.mounts.dev_tty);
 
         // master and slave was closed here
     }
@@ -233,8 +250,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // https://man7.org/linux/man-pages/man2/open_tree.2.html#EXAMPLES
     File::create("/dev/null").with_err("failed to create /dev/null")?;
-    move_mount(Some(&controller.mount_points.dev_null), None, None, Some("/dev/null"), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move /dev/null")?;
-    mem::drop(controller.mount_points.dev_null);
+    move_mount(Some(&controller.mounts.dev_null), None, None, Some("/dev/null"), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move /dev/null")?;
+    mem::drop(controller.mounts.dev_null);
+
+    move_mount(Some(&controller.mounts.sys), None, None, Some("/sys"), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move /sys")?;
+    mem::drop(controller.mounts.sys);
+    create_mount("/sys/fs/cgroup", "cgroup2", 0o555, libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV | libc::MS_RDONLY, None)?;
 
     let working_dir = config.working_dir.as_ref().map(|s| if s.is_empty() { "/" } else { s }).unwrap_or(&"/");
     env::set_current_dir(working_dir).with_err("failed to set current dir to working directory")?;
@@ -378,6 +399,9 @@ fn microdocker_main_process(container_dir: PathBuf, intermediate_pid: i32, conta
             info!("Warning: failed to remove container directory: {}", e);
         }
         info!("container {} stopped", context.main_pid);
+        if let Some(group) = &context.cgroup {
+            print_statistics(group);
+        }
         return Ok(());
     }
 }
@@ -622,13 +646,54 @@ fn apply_mapping(program: &str, sub: Option<(u32, u32)>, intermediate_pid: i32, 
     }).with_err(&format!("failed to call '{}'", program));
 }
 
+fn create_mount(target: &str, fs: &str, mode: u32, flags: u64, data: Option<&str>) -> Result<(), String> {
+    let target_dir = create_if_not_exists(target.into(), mode).with_err(&format!("failed to create mount point: {}", target))?;
+    mount(&fs, &target_dir, &fs, flags, data).with_err(&format!("failed to mount {} as {}", target, fs))?;
+
+    Ok(())
+}
+
+fn init_cgroup() -> Result<OwnedFd, String> {
+    let group = cgroup::get_current()?;
+
+    let procs = cgroup::get_procs_in_group(&group).with_err("failed to ensure group ownership")?;
+    if procs.len() > 1 || (procs.len() == 1 && !procs.first().unwrap().eq(&getpid())) {
+        return Err("current control group contains more than one process. microdocker will not interfere with someone else's group. use 'systemd-run --user --scope -p Delegate=yes microdocker run ...' or something like instead".into());
+    }
+
+    return Ok(group);
+}
+
+fn prepare_cgroup(group: &OwnedFd) -> Result<(), String> {
+    info!("preparing control group: {}", fd_name(group));
+
+    mkdirat(&group, &CGROUP_MICRODOCKER_GROUP, 0o755)?;
+    mkdirat(&group, &CGROUP_CONTAINER_GROUP, 0o755)?;
+    let microdocker_group = openat(&group, &CGROUP_MICRODOCKER_GROUP, libc::O_RDONLY)?;
+
+    cgroup::move_self_into(&microdocker_group)?;
+
+    let mut subtree_control_file = File::from(openat(&group, "cgroup.subtree_control", O_WRONLY)?);
+    subtree_control_file.write_all(b"+cpu +memory").with_err("failed to enable cgroup controllers for the child groups")?;
+
+    return Ok(());
+}
+
+fn print_statistics(group: &OwnedFd) {
+    for name in [CGROUP_MICRODOCKER_GROUP, CGROUP_CONTAINER_GROUP] {
+        if let Err(e) = cgroup_statistics::print(group, name) {
+            warn!("failed to read statistics of cgroup '{name}': {e}");
+        }
+    }
+}
+
 struct PackedLayers {
     location: PathBuf
 }
 
 impl PackedLayers {
     pub fn new() -> Result<PackedLayers, Box<dyn Error>> {
-        // you can generate random path instead of 'microdocker-pull' to parallel pulling images
+        // todo: you can generate random path instead of 'microdocker-pull' to parallel pulling images
         let temp_dir = env::temp_dir().join("microdocker-pull");
         if fs::read_dir(&temp_dir).is_ok() {
             return Err(format!("path {:#?} already exists, maybe another instance of microdocker is pulling images?", &temp_dir).into());
@@ -670,10 +735,12 @@ struct TokenResponse {
 struct ControllerProcessContext {
     main_pid: Pid,
     has_terminal: bool,
-    mount_points: DetachedMountPoints
+    mounts: DetachedMounts,
+    cgroup: Option<OwnedFd>
 }
 
-struct DetachedMountPoints {
+struct DetachedMounts {
     dev_tty: OwnedFd,
-    dev_null: OwnedFd
+    dev_null: OwnedFd,
+    sys: OwnedFd
 }

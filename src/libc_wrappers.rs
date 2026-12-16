@@ -4,13 +4,13 @@
 //
 // I wrote this file only because the existing nix library doesn’t support the new Linux API.
 
-use std::{ffi::{CStr, CString}, fmt::Write, io::Error, mem::{self, MaybeUninit}, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, raw::c_void}, path::PathBuf};
+use std::{ffi::{CStr, CString, OsStr}, fmt::Write, fs, io::Error, mem::{self, MaybeUninit}, os::{fd::{AsFd, AsRawFd, FromRawFd, OwnedFd}, raw::c_void, unix::ffi::OsStrExt}, path::PathBuf};
 
 use libc::{c_char, c_int, pidfd_info, pollfd, termios};
 
 use crate::common::WithErrExt;
 
-pub type Pid = i32;
+pub type Pid = libc::pid_t;
 
 // https://github.com/brauner/man-pages-md/blob/main/fsopen.md
 pub fn fsopen(fs_name: &str, flags: u32) -> Result<OwnedFd, String> {
@@ -100,8 +100,8 @@ pub fn move_mount<TFd: AsRawFd>(
 
 // https://man7.org/linux/man-pages/man2/pivot_root.2.html
 pub fn pivot_root(new_root: &PathBuf, put_old: &PathBuf) -> Result<(), String> {
-    let new_root = create_c_string(&new_root.to_string_lossy()).with_err("invalid new_root")?;
-    let put_old = create_c_string(&put_old.to_string_lossy()).with_err("invalid put_old")?;
+    let new_root = create_c_string(&new_root).with_err("invalid new_root")?;
+    let put_old = create_c_string(&put_old).with_err("invalid put_old")?;
 
     unsafe {
         if libc::syscall(libc::SYS_pivot_root, new_root.as_ptr(), put_old.as_ptr()) == -1 {
@@ -133,7 +133,7 @@ pub fn mknod(pathname: &str, mode: libc::mode_t, dev: libc::dev_t) -> Result<(),
 }
 
 // https://man7.org/linux/man-pages/man2/mount.2.html
-pub fn mount(source: &str, target: &str, fstype: &str, flags: u64, data: Option<&str>) -> Result<(), String> {
+pub fn mount(source: &str, target: impl AsRef<OsStr>, fstype: &str, flags: u64, data: Option<&str>) -> Result<(), String> {
     let source = create_c_string(source).with_err("invalid source")?;
     let target = create_c_string(target).with_err("invalid target")?;
     let fstype = create_c_string(fstype).with_err("invalid fstype")?;
@@ -463,6 +463,32 @@ pub fn open_tree(dirfd: &impl AsRawFd, path: &str, flags: u32) -> Result<OwnedFd
     }
 }
 
+// https://man7.org/linux/man-pages/man2/openat2.2.html
+pub fn openat(dir: &impl AsFd, path: impl AsRef<OsStr>, flags: i32) -> Result<OwnedFd, String> {
+    let c_path = create_c_string(&path).with_err("invalid path")?;
+
+    let fd = unsafe {
+        libc::openat(dir.as_fd().as_raw_fd(), c_path.as_ptr(), flags)
+    };
+    if fd == -1 {
+        return Err(format!("failed to open '{}': {}", path.as_ref().display(), Error::last_os_error()));
+    }
+
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+// https://man7.org/linux/man-pages/man2/mkdir.2.html
+pub fn mkdirat(dir: impl AsFd, path: impl AsRef<OsStr>, mode: libc::mode_t) -> Result<(), String> {
+    let c_path = create_c_string(&path).with_err("invalid path")?;
+
+    unsafe {
+        if libc::mkdirat(dir.as_fd().as_raw_fd(), c_path.as_ptr(), mode) == -1 {
+            return Err(format!("failed to create directory '{}': {}", path.as_ref().display(), Error::last_os_error()));
+        }
+        return Ok(());
+    }
+}
+
 // https://man7.org/linux/man-pages/man2/setsid.2.html
 pub fn setsid() -> Result<(), String> {
     unsafe {
@@ -535,11 +561,16 @@ pub fn get_pidfd_info(fd: &impl AsRawFd) -> Result<pidfd_info, String>{
     }
 }
 
+// custom functions
+pub fn fd_name(fd: impl AsFd) -> String {
+    return fs::read_link(format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd())).unwrap_or_else(|_| PathBuf::new()).to_string_lossy().into();
+}
+
 // utilities
-fn create_c_string(value: &str) -> Result<CString, String> {
-    match CString::new(value) {
+fn create_c_string(value: impl AsRef<OsStr>) -> Result<CString, String> {
+    match CString::new(value.as_ref().as_bytes()) {
         Ok(v) => Ok(v),
-        Err(e) => Err(format!("failed to create CString from: '{}', error: {}", value, e))
+        Err(e) => Err(format!("failed to create CString from: '{}', error: {}", value.as_ref().display(), e))
     }
 }
 
