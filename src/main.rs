@@ -3,7 +3,7 @@ use flate2::{bufread::GzDecoder};
 use log::{info, trace, warn};
 use microdocker::{
     cgroup, cgroup_statistics, command_args::{Commands, MicordockerCli}, common::{WithErrExt, create_if_not_exists, get_microdocker_data_directory, init_log}, image_repository::ImageRepository, ipc_commands::{CONTAINER_TO_MAIN_SYNC_UID_GID, MAIN_TO_CONTAINER_CONTINUE_AFTER_UID_GID}, libc_wrappers::{
-        FsconfigCommand, Pid, PollResult, chroot, current_winsize, dup2, execve, fd_name, fork, fsconfig, fsmount, fsopen, get_pidfd_info, get_username, getpid, getuid, grantpt, mkdirat, mount, move_mount, open_tree, openat, pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair, symlink, take_slave_from_fd, umount, unlockpt, unshare
+        FsconfigCommand, Pid, chroot, current_winsize, dup2, execve, fd_name, fork, fsconfig, fsmount, fsopen, get_pidfd_info, get_username, getpid, getuid, grantpt, mkdirat, mount, move_mount, open_tree, openat, pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair, symlink, take_slave_from_fd, umount, unlockpt, unshare
     }, models::{Descriptor, Image, ImageConfig, Index, Manifest}, reference::SimpleReference, seccomp::restrict_syscalls, termios_raii::TermiosState
 };
 use reqwest::{header::HeaderValue, Client, Response};
@@ -399,6 +399,7 @@ fn microdocker_main_process(container_dir: PathBuf, intermediate_pid: i32, conta
             info!("Warning: failed to remove container directory: {}", e);
         }
         info!("container {} stopped", context.main_pid);
+        info!("usage statistics grouped by microdocker and its container:");
         if let Some(group) = &context.cgroup {
             print_statistics(group);
         }
@@ -426,13 +427,9 @@ fn proxy(master: OwnedFd, pid: OwnedFd) -> Result<(), String> {
         let mut fds = [
             pollfd { fd: if master_open { master.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
             pollfd { fd: if stdin_open { stdin.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
-            pollfd { fd: pid.as_raw_fd(), events: libc::POLLIN, revents: 0}
+            pollfd { fd: if container_alive { pid.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 }
         ];
-        let result = poll(&mut fds)?;
-        match result {
-            PollResult::TimeOut => continue,
-            PollResult::Count(_) => {},
-        }
+        _ = poll(&mut fds)?;
         if ready(&fds[0]) {
             match master.read(&mut buffer) {
                 Ok(0) => {
@@ -441,7 +438,6 @@ fn proxy(master: OwnedFd, pid: OwnedFd) -> Result<(), String> {
                 },
                 Ok(n) => {
                     stdout.write_all(&buffer[..n]).with_err("failed to write master -> stdout")?;
-                    stdout.flush().with_err("failed to flush master -> stdout")?;
                 },
                 // EIO when slave closed
                 // https://github.com/torvalds/linux/blob/v7.0/drivers/tty/n_tty.c#L2140-L2141
@@ -459,7 +455,6 @@ fn proxy(master: OwnedFd, pid: OwnedFd) -> Result<(), String> {
                 },
                 Ok(n) => {
                     master.write_all(&buffer[..n]).with_err("failed to write stdin -> master")?;
-                    master.flush().with_err("failed to flush stdin -> master")?;
                 },
                 Err(e) => {
                     e.downcast().with_err("error while reading the host stdin")?;

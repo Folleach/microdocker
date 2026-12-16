@@ -518,21 +518,15 @@ pub fn pidfd_open(pid: &Pid) -> Result<OwnedFd, String> {
 }
 
 // https://man7.org/linux/man-pages/man2/poll.2.html
-pub enum PollResult {
-    TimeOut,
-    Count(i32)
-}
-pub fn poll(fds: &mut [pollfd]) -> Result<PollResult, String> {
+pub fn poll(fds: &mut [pollfd]) -> Result<i32, String> {
     unsafe {
-        let result = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0);
+        let result = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1);
         if result < 0 {
             return Err(format!("poll failed: {}", Error::last_os_error()));
         }
-        if result == 0 {
-            return Ok(PollResult::TimeOut);
-        }
+        // there may be a timeout but we have an infinite timeout = -1
 
-        return Ok(PollResult::Count(result));
+        return Ok(result)
     }
 }
 
