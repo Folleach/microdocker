@@ -657,7 +657,7 @@ fn init_cgroup() -> Result<OwnedFd, String> {
     let group = cgroup::get_current()?;
 
     let procs = cgroup::get_procs_in_group(&group).with_err("failed to ensure group ownership")?;
-    if procs.len() > 1 || (procs.len() == 1 && !procs.first().unwrap().eq(&getpid())) {
+    if procs.iter().any(|p| p != &getpid()) {
         return Err("current control group contains more than one process. microdocker will not interfere with someone else's group. use 'systemd-run --user --scope -p Delegate=yes microdocker run ...' or something like instead".into());
     }
 
