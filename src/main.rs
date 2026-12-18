@@ -101,10 +101,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     trace!("prepare container runtime");
 
-    let dev_tty = open_tree(&libc::AT_FDCWD, "/dev/tty", libc::OPEN_TREE_CLONE).with_err("failed to steal /dev/tty from host")?;
-    let dev_null = open_tree(&libc::AT_FDCWD, "/dev/null", libc::OPEN_TREE_CLONE).with_err("failed to steal /dev/null from host")?;
-    let sys_fd = open_tree(&libc::AT_FDCWD, "/sys", libc::OPEN_TREE_CLONE).with_err("failed to steal /sys from host")?;
-
     let (socket_main, socket_container) = socketpair().with_err("socketpair for main <-> container")?;
 
     if let Some(group) = &current_cgroup {
@@ -114,11 +110,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let controller = ControllerProcessContext {
         main_pid: pid,
         has_terminal: true,
-        mounts: DetachedMounts {
-            dev_tty,
-            dev_null,
-            sys: sys_fd
-        },
         cgroup: current_cgroup
     };
 
@@ -157,6 +148,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         _ => { }
     }
+
+    let dev_tty_mnt = open_tree(&libc::AT_FDCWD, "/dev/tty", libc::OPEN_TREE_CLONE).with_err("failed to steal /dev/tty from host")?;
+    let dev_null_mnt = open_tree(&libc::AT_FDCWD, "/dev/null", libc::OPEN_TREE_CLONE).with_err("failed to steal /dev/null from host")?;
+    // real /sys forces me to use CLONE_NEWNET.
+    // I'm not ready to setup a container network yet.
+    // let sys_mnt = open_tree(&libc::AT_FDCWD, "/sys", libc::OPEN_TREE_CLONE).with_err("failed to steal /sys from host")?;
 
     {
         // This block mounting the rootfs, using mount API because mount syscall has a data length limitation,
@@ -233,8 +230,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // mknod("/dev/tty", 0o666 | libc::S_IFCHR, libc::makedev(5, 0)).with_err("failed to create /dev/tty")?;
         File::create("/dev/tty").with_err("failed to create /dev/tty")?;
-        move_mount(Some(&controller.mounts.dev_tty), None, None, Some("/dev/tty"), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move /dev/tty")?;
-        mem::drop(controller.mounts.dev_tty);
+        move_mount(Some(&dev_tty_mnt), None, None, Some("/dev/tty"), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move /dev/tty")?;
+        mem::drop(dev_tty_mnt);
 
         // master and slave was closed here
     }
@@ -250,11 +247,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // https://man7.org/linux/man-pages/man2/open_tree.2.html#EXAMPLES
     File::create("/dev/null").with_err("failed to create /dev/null")?;
-    move_mount(Some(&controller.mounts.dev_null), None, None, Some("/dev/null"), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move /dev/null")?;
-    mem::drop(controller.mounts.dev_null);
+    move_mount(Some(&dev_null_mnt), None, None, Some("/dev/null"), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move /dev/null")?;
+    mem::drop(dev_null_mnt);
 
-    move_mount(Some(&controller.mounts.sys), None, None, Some("/sys"), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move /sys")?;
-    mem::drop(controller.mounts.sys);
+    create_mount("/sys", "tmpfs", 0o555, libc::MS_NOSUID | libc::MS_NOEXEC, Some("mode=555,size=4k"))?;
     create_mount("/sys/fs/cgroup", "cgroup2", 0o555, libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV | libc::MS_RDONLY, None)?;
 
     let working_dir = config.working_dir.as_ref().map(|s| if s.is_empty() { "/" } else { s }).unwrap_or(&"/");
@@ -399,8 +395,8 @@ fn microdocker_main_process(container_dir: PathBuf, intermediate_pid: i32, conta
             info!("Warning: failed to remove container directory: {}", e);
         }
         info!("container {} stopped", context.main_pid);
-        info!("usage statistics grouped by microdocker and its container:");
         if let Some(group) = &context.cgroup {
+            info!("usage statistics grouped by microdocker and its container:");
             print_statistics(group);
         }
         return Ok(());
@@ -730,12 +726,5 @@ struct TokenResponse {
 struct ControllerProcessContext {
     main_pid: Pid,
     has_terminal: bool,
-    mounts: DetachedMounts,
     cgroup: Option<OwnedFd>
-}
-
-struct DetachedMounts {
-    dev_tty: OwnedFd,
-    dev_null: OwnedFd,
-    sys: OwnedFd
 }
