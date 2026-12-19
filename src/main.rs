@@ -91,11 +91,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let digest = &manifest.config.as_ref().unwrap().digest;
             let image_reference = reference.clone().with_hash(digest.as_ref().expect("digest is not present"));
             let image_blob = registry_get(&image_reference, "blobs").await?.json::<Image>().await?;
-            let packed = download_layers(&reference, &manifest.layers).await;
+            let missing = missing_layers(&images, &manifest.layers, &overlay_directory)?;
+            let packed = download_layers(&reference, &missing).await;
             if let Err(err) = packed {
                 return Err(format!("failed to download layers: {}", err).into());
             }
-            unpack_layers(packed.unwrap(), &overlay_directory).await;
+            unpack_layers(packed.unwrap(), &overlay_directory, &images)?;
 
             images.append(vec![&reference, &image_reference], &manifest, &image_blob)?;
 
@@ -554,7 +555,26 @@ async fn get_blob(reference: &SimpleReference) -> Result<Bytes, Box<dyn Error>> 
     Ok(registry_get(reference, "blobs").await?.bytes().await?)
 }
 
-async fn download_layers(reference: &SimpleReference, layers: &Vec<Descriptor>) -> Result<PackedLayers, Box<dyn Error>> {
+fn missing_layers<'a>(images: &ImageRepository, layers: &'a [Descriptor], overlay_directory: &PathBuf) -> Result<Vec<&'a Descriptor>, Box<dyn Error>> {
+    let known = images.layers()?;
+    let mut missing = vec![];
+    for layer in layers {
+        let digest = layer.digest.as_deref().ok_or("digest is omited")?;
+        let unpacked = known.iter()
+            .find(|x| x.digest == digest)
+            .map(|x| SpecDigest::parse(&x.diff_id))
+            .transpose()?
+            .is_some_and(|x| overlay_directory.join(x.hash).is_dir());
+        if unpacked {
+            info!("layer already exists: {}", digest);
+        } else {
+            missing.push(layer);
+        }
+    }
+    Ok(missing)
+}
+
+async fn download_layers(reference: &SimpleReference, layers: &[&Descriptor]) -> Result<PackedLayers, Box<dyn Error>> {
     let packed = PackedLayers::new()?;
     for layer in layers {
         let digest = match &layer.digest {
@@ -573,20 +593,30 @@ async fn download_layers(reference: &SimpleReference, layers: &Vec<Descriptor>) 
     Ok(packed)
 }
 
-async fn unpack_layers(source: PackedLayers, destination: &PathBuf) {
-    for source in fs::read_dir(&source.location).expect("failed to read temp dir") {
-        if let Ok(entry) = source {
-            let mut tar = File::open(&entry.path()).unwrap();
-            let mut hasher = Sha256::new();
-            io::copy(&mut tar, &mut hasher).unwrap();
-            let hash = format!("{:x}", hasher.finalize());
-            let destination = destination.join(hash);
+fn unpack_layers(source: PackedLayers, destination: &PathBuf, images: &ImageRepository) -> Result<(), Box<dyn Error>> {
+    let known = images.layers()?;
+    for entry in fs::read_dir(&source.location)? {
+        let entry = entry?;
+        let digest = entry.file_name().into_string().map_err(|_| "layer file name is not utf-8")?;
+        let mut tar = File::open(&entry.path())?;
+        let mut hasher = Sha256::new();
+        io::copy(&mut tar, &mut hasher)?;
+        let hash = format!("{:x}", hasher.finalize());
+        let diff_id = format!("sha256:{hash}");
+        let destination = destination.join(&hash);
 
-            tar.seek(SeekFrom::Start(0)).unwrap();
-            let mut archive = Archive::new(tar);
-            archive.unpack(destination).unwrap();
+        let unpacked = known.iter().any(|x| x.diff_id == diff_id) && destination.is_dir();
+        if !unpacked {
+            if destination.exists() {
+                fs::remove_dir_all(&destination)?;
+            }
+            tar.seek(SeekFrom::Start(0))?;
+            Archive::new(tar).unpack(&destination)?;
         }
+
+        images.append_layer(&digest, &diff_id)?;
     }
+    Ok(())
 }
 
 // https://docs.docker.com/reference/dockerfile/#understand-how-cmd-and-entrypoint-interact

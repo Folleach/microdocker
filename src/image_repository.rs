@@ -12,9 +12,17 @@ pub struct ImageDescriptor {
     config: String
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+pub struct LayerDescriptor {
+    pub digest: String,
+    pub diff_id: String
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct ImagesList {
-    images: Vec<ImageDescriptor>
+    images: Vec<ImageDescriptor>,
+    #[serde(default)]
+    layers: Vec<LayerDescriptor>
 }
 
 pub struct ImageRepository {
@@ -64,13 +72,27 @@ impl ImageRepository {
         return self.store(&repository);
     }
 
+    pub fn layers(&self) -> Result<Vec<LayerDescriptor>, Box<dyn Error>> {
+        Ok(self.load()?.layers)
+    }
+
+    pub fn append_layer(&self, digest: &str, diff_id: &str) -> Result<(), Box<dyn Error>> {
+        let mut repository = self.load()?;
+        if repository.layers.iter().any(|x| x.digest == digest) {
+            return Ok(());
+        }
+        repository.layers.push(LayerDescriptor { digest: digest.to_owned(), diff_id: diff_id.to_owned() });
+        self.store(&repository)
+    }
+
     fn load(&self) -> Result<ImagesList, Box<dyn Error>> {
         let data = fs::read_to_string(self.path.join(REPOSITORY_FILENAME));
         let repository = match data {
             Ok(v) => serde_json::from_str(&v)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let repository = ImagesList {
-                    images: vec![]
+                    images: vec![],
+                    layers: vec![]
                 };
                 self.store(&repository)?;
                 repository
