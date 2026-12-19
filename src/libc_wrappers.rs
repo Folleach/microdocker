@@ -193,13 +193,12 @@ pub fn getpid() -> Pid {
 
 // https://man7.org/linux/man-pages/man3/wait.3p.html
 // this function is oversimplified
-pub fn waitpid(pid: Pid, options: i32) -> Result<(i32, i32), Error> {
+pub fn waitpid(pid: Pid) -> Result<(i32, i32), String> {
     unsafe {
         let mut stat_loc: i32 = 0;
-        let result = libc::waitpid(pid,  &mut stat_loc, options);
+        let result = libc::waitpid(pid,  &mut stat_loc, 0);
         match result {
-            0 => return Err(Error::new(std::io::ErrorKind::Unsupported, format!("unknown state: {result}"))),
-            -1 => return Err(Error::last_os_error()),
+            -1 => return Err(format!("waitpid failed: {}", Error::last_os_error())),
             pid => return Ok((pid, stat_loc)),
         }
     }

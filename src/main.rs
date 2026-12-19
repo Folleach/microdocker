@@ -3,7 +3,7 @@ use flate2::{bufread::GzDecoder};
 use log::{info, trace, warn};
 use microdocker::{
     cgroup, cgroup_statistics, command_args::{Commands, MicordockerCli}, common::{WithErrExt, create_if_not_exists, get_microdocker_data_directory, init_log}, image_repository::ImageRepository, ipc_commands::{CONTAINER_TO_MAIN_SYNC_UID_GID, MAIN_TO_CONTAINER_CONTINUE_AFTER_UID_GID}, libc_wrappers::{
-        FsconfigCommand, Pid, chroot, current_winsize, dup2, execve, fd_name, fork, fsconfig, fsmount, fsopen, get_pidfd_info, get_username, getpid, getuid, grantpt, mkdirat, mount, move_mount, open_tree, openat, pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair, symlink, take_slave_from_fd, umount, unlockpt, unshare
+        FsconfigCommand, Pid, chroot, current_winsize, dup2, execve, fd_name, fork, fsconfig, fsmount, fsopen, get_pidfd_info, get_username, getpid, getuid, grantpt, mkdirat, mount, move_mount, open_tree, openat, pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair, symlink, take_slave_from_fd, umount, unlockpt, unshare, waitpid
     }, models::{Descriptor, Image, ImageConfig, Index, Manifest}, reference::SimpleReference, seccomp::restrict_syscalls, termios_raii::TermiosState
 };
 use reqwest::{header::HeaderValue, Client, Response};
@@ -337,24 +337,8 @@ fn microdocker_main_process(container_dir: PathBuf, intermediate_pid: i32, conta
         let info = get_pidfd_info(&container_pid).with_err("failed to get pid")?;
         info!("container process id: {}", info.pid);
 
-        // let mut waitpid_task = tokio::task::spawn_blocking(move || {
-        //     loop {
-        //         let pid = waitpid(-1, 0); 
-        //         match pid {
-        //             Ok(result) if result.0 == container_pid => {
-        //                 info!("container process exited");
-        //                 break;
-        //             },
-        //             Ok(result) => {
-        //                 trace!("pid {} exited", result.0)
-        //             },
-        //             Err(v) => {
-        //                 info!("waitpid error: {}", v);
-        //                 break;
-        //             }
-        //         }
-        //     }
-        // });
+        _ = waitpid(intermediate_pid).with_err("waiting for intermediate process")?;
+        info!("intermediate process exited");
 
         if context.has_terminal {
             info!("wait for terminal");
@@ -371,7 +355,11 @@ fn microdocker_main_process(container_dir: PathBuf, intermediate_pid: i32, conta
             // https://man7.org/linux/man-pages/man3/termios.3.html
             let termios = TermiosState::make_raw().with_err("failed to switch host terminal to raw mode")?;
 
-            // todo: need to reap zombies until container is alive
+            // historical note: need to reap zombies while container is alive
+            // update: orphans/zombies don't leave their pid namespace,
+            //         SIGCHLD doesn't need to be handled as originally intended
+            //         see:
+            //         - https://man7.org/linux/man-pages/man7/pid_namespaces.7.html ("Adoption of orphaned children")
             proxy(master, container_pid).with_err("main process supervisor error")?;
 
             // restore terminal
