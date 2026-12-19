@@ -2,22 +2,34 @@ use bytes::Bytes;
 use flate2::{bufread::GzDecoder};
 use log::{info, trace, warn};
 use microdocker::{
-    cgroup, cgroup_statistics, command_args::{Commands, MicordockerCli}, common::{WithErrExt, create_if_not_exists, get_microdocker_data_directory, init_log}, image_repository::ImageRepository, ipc_commands::{CONTAINER_TO_MAIN_SYNC_UID_GID, MAIN_TO_CONTAINER_CONTINUE_AFTER_UID_GID}, libc_wrappers::{
-        FsconfigCommand, Pid, chroot, current_winsize, dup2, execve, fd_name, fork, fsconfig, fsmount, fsopen, get_pidfd_info, get_username, getpid, getuid, grantpt, mkdirat, mount, move_mount, open_tree, openat, pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair, symlink, take_slave_from_fd, umount, unlockpt, unshare, waitpid
+    cgroup,
+    cgroup_statistics,
+    command_args::{Commands, MicordockerCli},
+    common::{WithErrExt, create_if_not_exists, get_microdocker_data_directory, init_log},
+    image_repository::ImageRepository,
+    ipc_commands::{CONTAINER_TO_MAIN_SYNC_UID_GID, MAIN_TO_CONTAINER_CONTINUE_AFTER_UID_GID},
+    libc_wrappers::{
+        FsconfigCommand, Pid, chroot, current_winsize, dup2, execve, fd_name, fork, fsconfig, fsmount, fsopen,
+        get_pidfd_info, get_username, getpid, getuid, grantpt, mkdirat, mount, move_mount, open_tree, openat,
+        pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair,
+        symlink, take_slave_from_fd, umount, unlockpt, unshare, waitpid
     }, models::{Descriptor, Image, ImageConfig, Index, Manifest}, reference::SimpleReference, seccomp::restrict_syscalls, termios_raii::TermiosState
 };
-use reqwest::{header::HeaderValue, Client, Response};
+use reqwest::{Client, Response, Url, header::HeaderValue};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tar::Archive;
 use core::panic;
 use std::{
-    collections::HashMap, env, error::Error, ffi::CString, fs::{self, File, OpenOptions}, io::{self, BufReader, Read, Seek, SeekFrom, Write}, mem::{self, ManuallyDrop}, os::fd::{AsRawFd, FromRawFd, OwnedFd}, path::PathBuf, process::{Command, Output}, vec
+    collections::HashMap, env, error::Error, ffi::CString,
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    mem::{self, ManuallyDrop},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd}, path::PathBuf, process::{Command, Output}, vec
 };
 use libc::{MOVE_MOUNT_F_EMPTY_PATH, O_WRONLY, S_IRUSR, S_IWUSR, S_IXUSR, chmod, getgid, pollfd};
 use clap::Parser;
 
-const DEFAULT_REGISTRY_ADDRESS: &str = "https://registry-1.docker.io";
 const WWW_AUTHENTICATE_HEADER_NAME: &str = "WWW-Authenticate";
 const INDEX_SCHEMA: &str = "application/vnd.oci.image.index.v1+json";
 const MANIFEST_V2_SCHEMA: &str = "application/vnd.docker.distribution.manifest.v2+json";
@@ -77,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         image = rt.block_on(async {
             let manifest = get_manifest(&reference).await?;
             let digest = &manifest.config.as_ref().unwrap().digest;
-            let image_reference = reference.with_hash(digest.as_ref().expect("digest is not present"));
+            let image_reference = reference.clone().with_hash(digest.as_ref().expect("digest is not present"));
             let image_blob = registry_get(&image_reference, "blobs").await?.json::<Image>().await?;
             let packed = download_layers(&reference, &manifest.layers).await;
             if let Err(err) = packed {
@@ -472,10 +484,10 @@ fn parse_www_authenticate(header: &HeaderValue) -> HashMap<String, String> {
         .collect()
 }
 
-async fn get(url: &str) -> Result<Response, Box<dyn std::error::Error>> {
+async fn get(url: Url) -> Result<Response, Box<dyn std::error::Error>> {
     let client = Client::new();
     let mut response = client
-        .get(url)
+        .get(url.clone())
         // https://distribution.github.io/distribution/spec/manifest-v2-2/#backward-compatibility
         .header("Accept", MANIFEST_V2_SCHEMA)
         .header("Accept", MANIFEST_LIST_V2_SCHEMA)
@@ -508,18 +520,18 @@ async fn get(url: &str) -> Result<Response, Box<dyn std::error::Error>> {
     Ok(response)
 }
 
-async fn registry_get(reference: &SimpleReference, content: &str) -> Result<Response, Box<dyn std::error::Error>> {
-    let base = PathBuf::from(DEFAULT_REGISTRY_ADDRESS);
-    let url: String = base
-        .join("v2")
-        .join(&reference.path)
-        .join(content)
-        .join(reference.tag())
-        .to_str()
-        .unwrap()
-        .to_string();
+async fn registry_get(reference: &SimpleReference, service: &str) -> Result<Response, Box<dyn std::error::Error>> {
+    let address = reference.domain();
+    let mut url = Url::parse(&format!("{}{}", if address.starts_with("localhost") { "http://" } else { "https://"}, &address))?;
 
-    get(&url).await
+    url.path_segments_mut().unwrap()
+        .pop_if_empty()
+        .push("v2")
+        .extend(reference.path().split('/'))
+        .push(service)
+        .push(reference.tag());
+
+    get(url).await
 }
 
 // https://distribution.github.io/distribution/spec/api/#pulling-an-image-manifest
@@ -530,7 +542,7 @@ async fn get_manifest(reference: &SimpleReference) -> Result<Manifest, Box<dyn E
     if content_type == INDEX_SCHEMA {
         let index = response.json::<Index>().await?;
         let digest = index.manifests.first().expect("there is no manifests").digest.as_ref().unwrap();
-        return Box::pin(get_manifest(&reference.with_hash(&digest))).await;
+        return Box::pin(get_manifest(&reference.clone().with_hash(digest))).await;
     }
 
     let result = Box::pin(response.json::<Manifest>()).await?;
@@ -551,7 +563,7 @@ async fn download_layers(reference: &SimpleReference, layers: &Vec<Descriptor>) 
         };
         info!("pulling the layer: {}, size: {:#?}", digest, layer.size.unwrap_or_default());
 
-        let body = get_blob(&reference.with_hash(&digest)).await.expect("failed to fetch blob");
+        let body = get_blob(&reference.clone().with_hash(&digest)).await.expect("failed to fetch blob");
         let tar_path = packed.location.join(&digest);
         let mut tar = File::create(&tar_path).expect("failed to create tar file");
         let mut gzip = GzDecoder::new(BufReader::new(body.as_ref()));
