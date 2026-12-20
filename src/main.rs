@@ -2,17 +2,8 @@ use bytes::Bytes;
 use flate2::{bufread::GzDecoder};
 use log::{info, trace, warn};
 use microdocker::{
-    cgroup,
-    cgroup_statistics,
-    command_args::{Commands, MicordockerCli},
-    common::{WithErrExt, create_if_not_exists, get_microdocker_data_directory, init_log},
-    image_repository::ImageRepository,
-    ipc_commands::{CONTAINER_TO_MAIN_SYNC_UID_GID, MAIN_TO_CONTAINER_CONTINUE_AFTER_UID_GID},
-    libc_wrappers::{
-        FsconfigCommand, Pid, chroot, current_winsize, dup2, execve, fd_name, fork, fsconfig, fsmount, fsopen,
-        get_pidfd_info, get_username, getpid, getuid, grantpt, mkdirat, mount, move_mount, open_tree, openat,
-        pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair,
-        symlink, take_slave_from_fd, umount, unlockpt, unshare, waitpid
+    cgroup, cgroup_statistics, command_args::{Commands, MicordockerCli}, common::{WithErrExt, create_if_not_exists, get_microdocker_data_directory, init_log}, image_repository::ImageRepository, ipc_commands::{CONTAINER_TO_MAIN_SYNC_UID_GID, MAIN_TO_CONTAINER_CONTINUE_AFTER_UID_GID}, libc_wrappers::{
+        FsconfigCommand, Pid, chroot, current_winsize, dup2, execve, fd_name, fork, fsconfig, fsmount, fsopen, get_pidfd_info, get_username, getpid, getuid, grantpt, lsetxattr, mkdirat, mknod, mount, move_mount, open_tree, openat, pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair, symlink, take_slave_from_fd, umount, unlockpt, unshare, waitpid
     }, models::{Descriptor, Image, ImageConfig, Index, Manifest}, reference::SimpleReference, seccomp::restrict_syscalls, termios_raii::TermiosState
 };
 use reqwest::{Client, Response, Url, header::HeaderValue};
@@ -21,11 +12,7 @@ use sha2::{Digest, Sha256};
 use tar::Archive;
 use core::panic;
 use std::{
-    collections::HashMap, env, error::Error, ffi::CString,
-    fs::{self, File, OpenOptions},
-    io::{self, BufReader, Read, Seek, SeekFrom, Write},
-    mem::{self, ManuallyDrop},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd}, path::PathBuf, process::{Command, Output}, vec
+    collections::HashMap, env, error::Error, ffi::{CString, OsStr}, fs::{self, File, OpenOptions}, io::{self, BufReader, Read, Seek, SeekFrom, Write}, mem::{self, ManuallyDrop}, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::ffi::OsStrExt}, path::{Path, PathBuf}, process::{Command, Output}, vec
 };
 use libc::{MOVE_MOUNT_F_EMPTY_PATH, O_WRONLY, S_IRUSR, S_IWUSR, S_IXUSR, chmod, getgid, pollfd};
 use clap::Parser;
@@ -186,6 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
 
         let fs_fd = fsopen("overlay", 0)?;
+        fsconfig(&fs_fd, FsconfigCommand::SetFlag, Some("userxattr"), None, 0)?; // see replace_whiteout_files
         for lower in lowers?.into_iter().rev() {
             fsconfig(&fs_fd, FsconfigCommand::SetString, Some("lowerdir+"), Some(&lower), 0).with_err("failed to set lower dir")?;
         }
@@ -614,7 +602,39 @@ fn unpack_layers(source: PackedLayers, destination: &PathBuf, images: &ImageRepo
             Archive::new(tar).unpack(&destination)?;
         }
 
+        trace!("replace withouts files");
+        replace_whiteout_files(&destination).with_err("failed to replace whiteout files")?;
+
         images.append_layer(&digest, &diff_id)?;
+    }
+    Ok(())
+}
+
+// https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md#whiteouts
+// historical note: `.wh.` prefix comes from AUFS - an earlier union filesystem
+//                  https://aufs.sourceforge.net/aufs6/man.html
+fn replace_whiteout_files(dir: &Path) -> Result<(), String> {
+    const WHITEOUT_PREFIX: &str = ".wh.";
+    const WHITEOUT_OPAQUE: &str = ".wh..wh..opq";
+    const WHITEOUT_OPAQUE_ATTR: &str = "user.overlay.opaque";
+    // https://github.com/rust-lang/rust/issues/69684
+    for entry in walkdir::WalkDir::new(dir).follow_links(false) {
+        let entry = entry.with_err(&format!("take dir entry of {}", dir.display()))?;
+        let path = entry.path();
+        let parent = path.parent().ok_or_else(|| format!("path {} has no parent", path.display()))?;
+        let name = entry.file_name();
+
+        if name.eq(WHITEOUT_OPAQUE) {
+            fs::remove_file(&path).with_err(&format!("remove whiteout file {}", path.display()))?;
+            lsetxattr(&parent, WHITEOUT_OPAQUE_ATTR, b"y", 0).with_err(&format!("failed to set {}=y", WHITEOUT_OPAQUE_ATTR))?;
+            continue;
+        }
+
+        if let Some(rest) = name.as_encoded_bytes().strip_prefix(WHITEOUT_PREFIX.as_bytes()) {
+            fs::remove_file(&path).with_err(&format!("remove whiteout file {}", path.display()))?;
+            mknod(&parent.join(OsStr::from_bytes(rest)), libc::S_IFCHR, libc::makedev(0, 0))?;
+            continue;
+        };
     }
     Ok(())
 }

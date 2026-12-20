@@ -26,6 +26,7 @@ pub fn fsopen(fs_name: &str, flags: u32) -> Result<OwnedFd, String> {
 
 // https://github.com/torvalds/linux/blob/155a3c003e555a7300d156a5252c004c392ec6b0/include/uapi/linux/mount.h#L98
 pub enum FsconfigCommand {
+    SetFlag = 0,
     SetString = 1,
     CmdCreate = 6,
 }
@@ -121,8 +122,20 @@ pub fn chroot(target: &str) -> Result<(), String> {
     return Ok(());
 }
 
+// https://man7.org/linux/man-pages/man2/setxattr.2.html
+pub fn lsetxattr(path: impl AsRef<OsStr>, name: &str, value: &[u8], flags: i32) -> Result<(), String> {
+    let path = create_c_string(path).with_err("invalid path")?;
+    let name = create_c_string(name).with_err("invalid name")?;
+    unsafe {
+        if libc::lsetxattr(path.as_ptr(), name.as_ptr(), value.as_ptr() as *const c_void, value.len(), flags) == -1 {
+            return Err(format!("mknod failed: {}", Error::last_os_error()));
+        }
+    }
+    return Ok(());
+}
+
 // https://man7.org/linux/man-pages/man2/mknod.2.html
-pub fn mknod(pathname: &str, mode: libc::mode_t, dev: libc::dev_t) -> Result<(), String> {
+pub fn mknod(pathname: impl AsRef<OsStr>, mode: libc::mode_t, dev: libc::dev_t) -> Result<(), String> {
     let pathname = create_c_string(pathname).with_err("invalid pathname")?;
     unsafe {
         if libc::mknod(pathname.as_ptr(), mode, dev) == -1 {
