@@ -1,6 +1,6 @@
 // This file contains routine helper functions; nothing interesting here.
 
-use std::{env, error::Error, fmt::Display, fs::DirBuilder, io::Write, os::unix::fs::DirBuilderExt, path::PathBuf};
+use std::{env, error::Error, fmt::Display, fs::DirBuilder, io::Write, os::unix::fs::DirBuilderExt, path::{Path, PathBuf}};
 
 pub trait WithErrExt<T, E> where E : Display {
     fn with_err(self, prefix: &str) -> Result<T, String>;
@@ -22,10 +22,11 @@ pub fn get_microdocker_data_directory() -> Result<PathBuf, Box<dyn Error>> {
         }
     };
 
-    create_if_not_exists(base.join("microdocker"), 0o700)
+    create_if_not_exists(&base.join("microdocker"), 0o700)
 }
 
-pub fn create_if_not_exists(path: PathBuf, mode: u32) -> Result<PathBuf, Box<dyn Error>> {
+pub fn create_if_not_exists(path: impl AsRef<Path>, mode: u32) -> Result<PathBuf, Box<dyn Error>> {
+    let path = path.as_ref();
     DirBuilder::new()
         .recursive(true)
         .mode(mode)
@@ -34,7 +35,7 @@ pub fn create_if_not_exists(path: PathBuf, mode: u32) -> Result<PathBuf, Box<dyn
             e.kind(),
             format!("failed to create directory {}: {e}", path.display()),
         ))?;
-    Ok(path)
+    Ok(PathBuf::from(path))
 }
 
 pub fn init_log(verbose: bool) {

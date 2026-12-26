@@ -238,6 +238,17 @@ pub fn unshare(flags: i32) -> Result<(), String> {
     return Ok(());
 }
 
+
+// https://man7.org/linux/man-pages/man2/setns.2.html
+pub fn setns(fd: &impl AsRawFd, nstype: i32) -> Result<(), String> {
+    unsafe {
+        if libc::setns(fd.as_raw_fd(), nstype) == -1 {
+            return Err(format!("setns failed: {}", Error::last_os_error()));
+        }
+    }
+    return Ok(());
+}
+
 pub fn socket_write(fd: &impl AsRawFd, value: i32) -> Result<(), String> {
     let buf = value.to_ne_bytes();
     let n = unsafe { libc::send(fd.as_raw_fd(), buf.as_ptr().cast(), 4, libc::MSG_NOSIGNAL) };

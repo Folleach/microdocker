@@ -1,9 +1,9 @@
 use bytes::Bytes;
 use flate2::{bufread::GzDecoder};
-use log::{info, trace, warn};
+use log::{error, info, trace, warn};
 use microdocker::{
     cgroup, cgroup_statistics, command_args::{Commands, MicordockerCli}, common::{WithErrExt, create_if_not_exists, get_microdocker_data_directory, init_log}, image_repository::ImageRepository, ipc_commands::{CONTAINER_TO_MAIN_SYNC_UID_GID, MAIN_TO_CONTAINER_CONTINUE_AFTER_UID_GID}, libc_wrappers::{
-        ExitStatus, FsconfigCommand, Pid, chroot, current_winsize, dup2, execve, exit_code_of_pidfd, fd_name, fork, fsconfig, fsmount, fsopen, get_pidfd_info, get_username, getpid, getuid, grantpt, lsetxattr, mkdirat, mknod, mount, move_mount, open_tree, openat, pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair, symlink, take_slave_from_fd, umount, unlockpt, unshare, waitpid
+        ExitStatus, FsconfigCommand, Pid, chroot, current_winsize, dup2, execve, exit_code_of_pidfd, fd_name, fork, fsconfig, fsmount, fsopen, get_pidfd_info, get_username, getpid, getuid, grantpt, lsetxattr, mkdirat, mknod, mount, move_mount, open_tree, openat, pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setns, setsid, socket_read, socket_write, socketpair, symlink, take_slave_from_fd, umount, unlockpt, unshare, waitpid
     }, models::{Descriptor, Image, ImageConfig, Index, Manifest}, reference::SimpleReference, seccomp::restrict_syscalls, termios_raii::TermiosState
 };
 use reqwest::{Client, Response, Url, header::HeaderValue};
@@ -12,9 +12,9 @@ use sha2::{Digest, Sha256};
 use tar::Archive;
 use core::panic;
 use std::{
-    collections::HashMap, env, error::Error, ffi::{CString, OsStr}, fs::{self, File, OpenOptions}, io::{self, BufReader, Read, Seek, SeekFrom, Write}, mem::{self, ManuallyDrop}, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::ffi::OsStrExt}, path::{Path, PathBuf}, process::{Command, Output}, vec
+    collections::HashMap, env, error::Error, ffi::{OsStr}, fs::{self, File, OpenOptions}, io::{self, BufReader, Read, Seek, SeekFrom, Write}, mem::{self, ManuallyDrop}, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::ffi::OsStrExt}, path::{Path, PathBuf}, process::{Command, Output}, vec
 };
-use libc::{MOVE_MOUNT_F_EMPTY_PATH, O_WRONLY, S_IRUSR, S_IWUSR, S_IXUSR, chmod, getgid, pollfd};
+use libc::{MOVE_MOUNT_F_EMPTY_PATH, O_WRONLY, getgid, pollfd};
 use clap::Parser;
 
 const WWW_AUTHENTICATE_HEADER_NAME: &str = "WWW-Authenticate";
@@ -44,15 +44,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     trace!("create default directories if not exists");
     let data_directory = get_microdocker_data_directory()?;
     trace!("data directory: {}", &data_directory.to_string_lossy());
-    let image_directory = create_if_not_exists(data_directory.join("image"), 0o700)?;
-    let overlay_directory = create_if_not_exists(data_directory.join("overlay2"), 0o700)?;
-    let containers_direcotry2 = create_if_not_exists(data_directory.join("containers"), 0o700)?;
+    let image_directory = create_if_not_exists(&data_directory.join("image"), 0o700)?;
+    let overlay_directory = create_if_not_exists(&data_directory.join("overlay2"), 0o700)?;
+    let containers_directory = create_if_not_exists(&data_directory.join("containers"), 0o700)?;
 
     let pid = getpid();
-    let current_container_directory = create_if_not_exists(containers_direcotry2.join(pid.to_string()), 0o700)?;
-    let work_dir = create_if_not_exists(current_container_directory.join("work"), 0o700)?;
-    let diff_dir = create_if_not_exists(current_container_directory.join("diff"), 0o700)?;
-    let merged_dir = create_if_not_exists(current_container_directory.join("merged"), 0o700)?;
+    let container_directory = DataState::new(&containers_directory.join(pid.to_string()))?;
 
     let current_cgroup = {
         match init_cgroup() {
@@ -118,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         child_pid => {
             mem::drop(socket_container);
             microdocker_main_process(
-                current_container_directory,
+                container_directory,
                 child_pid,
                 socket_main,
                 controller
@@ -127,6 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     // intermediate process
+    let container_directory = ManuallyDrop::new(container_directory); // let the main task clean up the state dir
     mem::drop(socket_main);
     let socket = socket_container;
 
@@ -179,12 +177,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for lower in lowers?.into_iter().rev() {
             fsconfig(&fs_fd, FsconfigCommand::SetString, Some("lowerdir+"), Some(&lower), 0).with_err("failed to set lower dir")?;
         }
-        fsconfig(&fs_fd, FsconfigCommand::SetString, Some("upperdir"), Some(&diff_dir.into_os_string().into_string().unwrap()), 0).with_err("failed to set upper dir")?;
-        fsconfig(&fs_fd, FsconfigCommand::SetString, Some("workdir"), Some(&work_dir.into_os_string().into_string().unwrap()), 0).with_err("failed to set work dir")?;
+        fsconfig(&fs_fd, FsconfigCommand::SetString, Some("upperdir"), Some(&container_directory.diff.to_str().unwrap()), 0).with_err("failed to set upper dir")?;
+        fsconfig(&fs_fd, FsconfigCommand::SetString, Some("workdir"), Some(&container_directory.work.to_str().unwrap()), 0).with_err("failed to set work dir")?;
         fsconfig(&fs_fd, FsconfigCommand::CmdCreate, Option::None, Option::None, 0).with_err("failed to create config command")?;
         let mnt_fd = fsmount(&fs_fd, 0, 0).with_err("failed to mount rootfs")?;
 
-        let target: std::borrow::Cow<'_, str> = merged_dir.to_string_lossy();
+        let target: std::borrow::Cow<'_, str> = container_directory.merged.to_string_lossy();
         move_mount(Some(&mnt_fd), None, None, Some(&target), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move rootfs to path")?;
     }
 
@@ -202,10 +200,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     setsid().with_err("failed to create new session")?;
 
     // https://man7.org/linux/man-pages/man2/pivot_root.2.html#EXAMPLES
-    let old_root = merged_dir.join("old_root");
-    env::set_current_dir(&merged_dir)?;
+    let old_root = container_directory.merged.join("old_root");
+    env::set_current_dir(&container_directory.merged)?;
     fs::create_dir(&old_root)?;
-    pivot_root(&merged_dir, &old_root)?;
+    pivot_root(&container_directory.merged, &old_root)?;
     env::set_current_dir("/")?;
     chroot(".")?;
 
@@ -299,8 +297,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     return Ok(());
 }
 
-fn microdocker_main_process(container_dir: PathBuf, intermediate_pid: i32, contaner_ipc: OwnedFd, context: ControllerProcessContext) -> Result<(), String> {
-    info!("container stored in: {}", &container_dir.to_string_lossy());
+fn microdocker_main_process(mut data_state: DataState, intermediate_pid: i32, contaner_ipc: OwnedFd, context: ControllerProcessContext) -> Result<(), String> {
+    info!("container stored in: {}", &data_state.home.display());
 
     trace!("setting up main process as child subreaper");
     prctl(libc::PR_SET_CHILD_SUBREAPER).with_err("failed to set main process as child subreaper")?;
@@ -337,6 +335,10 @@ fn microdocker_main_process(container_dir: PathBuf, intermediate_pid: i32, conta
         if let Err(e) = apply_mapping("newgidmap", gid_map.ok(), intermediate_pid, host_gid) {
             info!("error while applying gid mapping: {}", e);
         }
+
+        let user_ns = File::open(format!("/proc/{intermediate_pid}/ns/user")).with_err("failed to open container user namespace")?;
+        data_state.user_ns = Some(user_ns.into());
+
         trace!("continue the intermediate process");
         socket_write(&contaner_ipc, MAIN_TO_CONTAINER_CONTINUE_AFTER_UID_GID)?;
 
@@ -382,18 +384,8 @@ fn microdocker_main_process(container_dir: PathBuf, intermediate_pid: i32, conta
             // let _ = waitpid_task.await;
         }
 
-        // todo: make container removal stable.
-        if let Err(e) = env::set_current_dir(&container_dir) {
-            return Err(format!("failed to change directory to: {:#?}, error: {}", &container_dir, e).into());
-        }
-        let work_dir = container_dir.join("work").join("work").into_os_string().into_string().unwrap();
-        let c_work_dir = CString::new(work_dir).unwrap();
-        if chmod(c_work_dir.as_ptr(), S_IRUSR | S_IWUSR | S_IXUSR) == -1 {
-            info!("Warning: failed to chmod work/work: {}", std::io::Error::last_os_error());
-        };
-        if let Err(e) = fs::remove_dir_all(container_dir) {
-            info!("Warning: failed to remove container directory: {}", e);
-        }
+        mem::drop(data_state);
+
         info!("container {} stopped", context.main_pid);
         if let Some(group) = &context.cgroup {
             info!("usage statistics grouped by microdocker and its container:");
@@ -700,9 +692,9 @@ fn apply_mapping(program: &str, sub: Option<(u32, u32)>, intermediate_pid: i32, 
     }).with_err(&format!("failed to call '{}'", program));
 }
 
-fn create_mount(target: &str, fs: &str, mode: u32, flags: u64, data: Option<&str>) -> Result<(), String> {
-    let target_dir = create_if_not_exists(target.into(), mode).with_err(&format!("failed to create mount point: {}", target))?;
-    mount(&fs, &target_dir, &fs, flags, data).with_err(&format!("failed to mount {} as {}", target, fs))?;
+fn create_mount(target: impl AsRef<Path>, fs: &str, mode: u32, flags: u64, data: Option<&str>) -> Result<(), String> {
+    let target_dir = create_if_not_exists(&target, mode).with_err(&format!("failed to create mount point: {}", &target.as_ref().display()))?;
+    mount(&fs, &target_dir, &fs, flags, data).with_err(&format!("failed to mount {} as {}", &target.as_ref().display(), fs))?;
 
     Ok(())
 }
@@ -790,4 +782,56 @@ struct ControllerProcessContext {
     main_pid: Pid,
     has_terminal: bool,
     cgroup: Option<OwnedFd>
+}
+
+struct DataState {
+    home: PathBuf,
+    work: PathBuf,
+    diff: PathBuf,
+    merged: PathBuf,
+
+    user_ns: Option<OwnedFd>
+}
+
+impl DataState {
+    pub fn new(path: &Path) -> Result<DataState, String> {
+        let home = create_if_not_exists(&path, 0o700).with_err("failed to create container directory")?;
+        let work = create_if_not_exists(&home.join("work"), 0o700).with_err(&format!("failed to create work derectory inside {}", &home.display()))?;
+        // without 0o755 on `/` users inside the container won't even be able to run `/bin/bash`
+        let diff = create_if_not_exists(&home.join("diff"), 0o755).with_err(&format!("failed to create diff derectory inside {}", &home.display()))?;
+        let merged = create_if_not_exists(&home.join("merged"), 0o700).with_err(&format!("failed to create merged derectory inside {}", &home.display()))?;
+
+        return Ok(DataState { home, work, diff, merged, user_ns: None });
+    }
+
+    pub fn cleanup(&self) -> Result<(), String> {
+        match fork().with_err("failed to fork cleanup process")? {
+            0 => {
+                let result = self.user_ns
+                    .as_ref()
+                    .map_or(Ok(()), |ns| setns(ns, libc::CLONE_NEWUSER))
+                    .and_then(|_| fs::remove_dir_all(&self.home).with_err(&format!("failed to remove {}", self.home.display())));
+                if let Err(e) = &result {
+                    info!("cleanup process: {}", e);
+                }
+                unsafe { libc::_exit(if result.is_ok() { 0 } else { 1 }) }
+            },
+            pid => {
+                let (_, status) = waitpid(pid).with_err("waiting for cleanup process")?;
+                if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                    return Ok(());
+                }
+                Err(format!("cleanup process failed, exit code: {status}"))
+            }
+        }
+    }
+}
+
+impl Drop for DataState {
+    fn drop(&mut self) {
+        info!("removing the container state: {}", &self.home.display());
+        if let Err(e) = self.cleanup() {
+            error!("failed to clean up state directory: {}", e);
+        }
+    }
 }
