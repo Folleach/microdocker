@@ -361,12 +361,17 @@ fn microdocker_main_process(container_dir: PathBuf, intermediate_pid: i32, conta
             //         SIGCHLD doesn't need to be handled as originally intended
             //         see:
             //         - https://man7.org/linux/man-pages/man7/pid_namespaces.7.html ("Adoption of orphaned children")
-            proxy(master, container_pid).with_err("main process supervisor error")?;
+            let status = proxy(master, container_pid).with_err("main process supervisor error")?;
 
             // restore terminal
             mem::drop(termios);
 
-            info!("supervisor done its job, remove the container state");
+            let reason = match status {
+                ExitStatus::Exited { code } => format!("exit code: {code}"),
+                ExitStatus::Killed { signal } => format!("killed by signal {signal}"),
+                ExitStatus::Dumped { signal } => format!("killed by signal {signal} (code dumped)"),
+            };
+            info!("container process exited: {reason}");
         } else {
             // let _ = waitpid_task.await;
         }
@@ -396,7 +401,10 @@ fn ready(p: &pollfd) -> bool {
     p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
 }
 
-fn proxy(master: OwnedFd, pid: OwnedFd) -> Result<(), String> {
+// do not write anything to the terminal in this function
+// the terminal is curently in raw mode
+// so any output will be printed with a staircase effect
+fn proxy(master: OwnedFd, pid: OwnedFd) -> Result<ExitStatus, String> {
     let mut master = File::from(master);
     let mut stdin = ManuallyDrop::new(unsafe { File::from_raw_fd(io::stdin().as_raw_fd()) });
     let mut stdout = ManuallyDrop::new(unsafe { File::from_raw_fd(io::stdout().as_raw_fd()) });
@@ -404,15 +412,15 @@ fn proxy(master: OwnedFd, pid: OwnedFd) -> Result<(), String> {
 
     let mut master_open = true;
     let mut stdin_open = true;
-    let mut container_alive = true;
+    let mut container_exit_status: Option<ExitStatus> = None;
     loop {
-        if !master_open && !container_alive {
+        if !master_open && container_exit_status.is_some() {
             break;
         }
         let mut fds = [
             pollfd { fd: if master_open { master.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
             pollfd { fd: if stdin_open { stdin.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
-            pollfd { fd: if container_alive { pid.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 }
+            pollfd { fd: if container_exit_status.is_none() { pid.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 }
         ];
         _ = poll(&mut fds)?;
         if ready(&fds[0]) {
@@ -447,18 +455,11 @@ fn proxy(master: OwnedFd, pid: OwnedFd) -> Result<(), String> {
             }
         }
         if ready(&fds[2]) {
-            let status = exit_code_of_pidfd(&pid).with_err("take container exit code")?;
-            let reason = match status {
-                ExitStatus::Exited { code } => format!("exit code: {code}"),
-                ExitStatus::Killed { signal } => format!("killed by signal {signal}"),
-                ExitStatus::Dumped { signal } => format!("killed by signal {signal} (code dumped)"),
-            };
-            info!("container process exited: {reason}");
-            container_alive = false;
+            container_exit_status = Some(exit_code_of_pidfd(&pid).with_err("take container exit code")?);
         }
     }
 
-    Ok(())
+    Ok(container_exit_status.expect("loop breaks when the container has exited"))
 }
 
 fn parse_www_authenticate(header: &HeaderValue) -> HashMap<String, String> {
