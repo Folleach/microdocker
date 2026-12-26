@@ -3,7 +3,7 @@ use flate2::{bufread::GzDecoder};
 use log::{info, trace, warn};
 use microdocker::{
     cgroup, cgroup_statistics, command_args::{Commands, MicordockerCli}, common::{WithErrExt, create_if_not_exists, get_microdocker_data_directory, init_log}, image_repository::ImageRepository, ipc_commands::{CONTAINER_TO_MAIN_SYNC_UID_GID, MAIN_TO_CONTAINER_CONTINUE_AFTER_UID_GID}, libc_wrappers::{
-        FsconfigCommand, Pid, chroot, current_winsize, dup2, execve, fd_name, fork, fsconfig, fsmount, fsopen, get_pidfd_info, get_username, getpid, getuid, grantpt, lsetxattr, mkdirat, mknod, mount, move_mount, open_tree, openat, pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair, symlink, take_slave_from_fd, umount, unlockpt, unshare, waitpid
+        ExitStatus, FsconfigCommand, Pid, chroot, current_winsize, dup2, execve, exit_code_of_pidfd, fd_name, fork, fsconfig, fsmount, fsopen, get_pidfd_info, get_username, getpid, getuid, grantpt, lsetxattr, mkdirat, mknod, mount, move_mount, open_tree, openat, pidfd_open, pivot_root, poll, prctl, recv_fd, send_fd, set_winsize, setsid, socket_read, socket_write, socketpair, symlink, take_slave_from_fd, umount, unlockpt, unshare, waitpid
     }, models::{Descriptor, Image, ImageConfig, Index, Manifest}, reference::SimpleReference, seccomp::restrict_syscalls, termios_raii::TermiosState
 };
 use reqwest::{Client, Response, Url, header::HeaderValue};
@@ -447,7 +447,13 @@ fn proxy(master: OwnedFd, pid: OwnedFd) -> Result<(), String> {
             }
         }
         if ready(&fds[2]) {
-            info!("container process exited");
+            let status = exit_code_of_pidfd(&pid).with_err("take container exit code")?;
+            let reason = match status {
+                ExitStatus::Exited { code } => format!("exit code: {code}"),
+                ExitStatus::Killed { signal } => format!("killed by signal {signal}"),
+                ExitStatus::Dumped { signal } => format!("killed by signal {signal} (code dumped)"),
+            };
+            info!("container process exited: {reason}");
             container_alive = false;
         }
     }

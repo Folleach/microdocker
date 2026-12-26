@@ -6,7 +6,7 @@
 
 use std::{ffi::{CStr, CString, OsStr}, fmt::Write, fs, io::Error, mem::{self, MaybeUninit}, os::{fd::{AsFd, AsRawFd, FromRawFd, OwnedFd}, raw::c_void, unix::ffi::OsStrExt}, path::PathBuf};
 
-use libc::{c_char, c_int, pidfd_info, pollfd, termios};
+use libc::{c_char, c_int, id_t, pidfd_info, pollfd, termios};
 
 use crate::common::WithErrExt;
 
@@ -570,6 +570,31 @@ pub fn get_pidfd_info(fd: &impl AsRawFd) -> Result<pidfd_info, String>{
 // custom functions
 pub fn fd_name(fd: impl AsFd) -> String {
     return fs::read_link(format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd())).unwrap_or_else(|_| PathBuf::new()).to_string_lossy().into();
+}
+
+// https://man7.org/linux/man-pages/man2/waitid.2.html
+pub enum ExitStatus {
+    Exited { code: u8 },
+    Killed { signal: i32 },
+    Dumped { signal: i32 }
+}
+
+pub fn exit_code_of_pidfd(fd: &impl AsRawFd) -> Result<ExitStatus, String> {
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let result = libc::waitid(libc::P_PIDFD, fd.as_raw_fd() as id_t, &mut info, libc::WEXITED);
+        let status = info.si_status();
+        if result < 0 {
+            return Err(format!("waitid failed: {}", Error::last_os_error()));
+        }
+        
+        return match info.si_code {
+            libc::CLD_EXITED => Ok(ExitStatus::Exited { code: status as u8 }),
+            libc::CLD_KILLED => Ok(ExitStatus::Killed { signal: status }),
+            libc::CLD_DUMPED => Ok(ExitStatus::Dumped { signal: status }),
+            code => unreachable!("unexpected si_code {code} with WEXITED")
+        }
+    }
 }
 
 // utilities
