@@ -388,7 +388,7 @@ fn microdocker_main_process(mut data_state: DataState, intermediate_pid: i32, co
 
         info!("container {} stopped", context.main_pid);
         if let Some(group) = &context.cgroup {
-            info!("usage statistics grouped by microdocker and its container:");
+            info!("usage statistics grouped by microdocker, its container and both combined:");
             print_statistics(group);
         }
         return Ok(());
@@ -726,8 +726,13 @@ fn prepare_cgroup(group: &OwnedFd) -> Result<(), String> {
 }
 
 fn print_statistics(group: &OwnedFd) {
-    for name in [CGROUP_MICRODOCKER_GROUP, CGROUP_CONTAINER_GROUP] {
-        if let Err(e) = cgroup_statistics::print(group, name) {
+    let groups = [
+        (CGROUP_MICRODOCKER_GROUP, CGROUP_MICRODOCKER_GROUP),
+        (CGROUP_CONTAINER_GROUP, CGROUP_CONTAINER_GROUP),
+        (".", "combined"),
+    ];
+    for (path, name) in groups {
+        if let Err(e) = cgroup_statistics::print(group, path, name) {
             warn!("failed to read statistics of cgroup '{name}': {e}");
         }
     }

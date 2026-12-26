@@ -6,8 +6,8 @@ use log::info;
 
 use crate::libc_wrappers::openat;
 
-pub fn print(parent: &OwnedFd, name: &str) -> Result<(), String> {
-    let dir = openat(parent, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+pub fn print(parent: &OwnedFd, path: &str, name: &str) -> Result<(), String> {
+    let dir = openat(parent, path, libc::O_RDONLY | libc::O_DIRECTORY)?;
 
     // --- cpu ---
     let cpu_text = read_cgroup_file(&dir, "cpu.stat")?;
