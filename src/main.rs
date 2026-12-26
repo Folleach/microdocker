@@ -155,6 +155,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // I'm not ready to setup a container network yet.
     // let sys_mnt = open_tree(&libc::AT_FDCWD, "/sys", libc::OPEN_TREE_CLONE).with_err("failed to steal /sys from host")?;
 
+    let etc_resolv_conf = open_tree(&libc::AT_FDCWD, "/etc/resolv.conf", libc::OPEN_TREE_CLONE).with_err("failed to steal /etc/resolv.conf from host")?;
+
     {
         // This block mounting the rootfs, using mount API because mount syscall has a data length limitation,
         // which doesn't work for a large number of layers.
@@ -250,6 +252,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     File::create("/dev/null").with_err("failed to create /dev/null")?;
     move_mount(Some(&dev_null_mnt), None, None, Some("/dev/null"), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move /dev/null")?;
     mem::drop(dev_null_mnt);
+
+    File::create("/etc/resolv.conf").with_err("failed to create /dev/null")?;
+    move_mount(Some(&etc_resolv_conf), None, None, Some("/etc/resolv.conf"), MOVE_MOUNT_F_EMPTY_PATH).with_err("failed to move /etc/resolv.conf")?;
+    mem::drop(etc_resolv_conf);
 
     create_mount("/sys", "tmpfs", 0o555, libc::MS_NOSUID | libc::MS_NOEXEC, Some("mode=555,size=4k"))?;
     create_mount("/sys/fs/cgroup", "cgroup2", 0o555, libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV | libc::MS_RDONLY, None)?;
